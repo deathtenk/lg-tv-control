@@ -10,6 +10,7 @@ import socket
 import sys
 import time
 from pathlib import Path
+from queue import Empty
 
 from wakeonlan import wake
 from pywebostv.connection import WebOSClient
@@ -432,6 +433,60 @@ def wait_for_tv(host, port=3001, timeout=TV_REACHABLE_TIMEOUT):
     return False
 
 
+class PairingError(RuntimeError):
+    """Registration needs user action, so waking or retrying won't help."""
+
+
+def register_webos(client, store, timeout):
+    # Recent webOS releases reject pywebostv's bundled test certificate.
+    # Use normal on-screen consent and a fresh manifest for each connection.
+    payload = {
+        "forcePairing": False,
+        "pairingType": "PROMPT",
+        "manifest": {
+            "manifestVersion": 1,
+            "permissions": [
+                "READ_INPUT_DEVICE_LIST",
+                "READ_RUNNING_APPS",
+                "CONTROL_INPUT_TV",
+                "CONTROL_DISPLAY",
+                "LAUNCH",
+            ],
+        },
+    }
+    if store.get("client_key"):
+        payload["client-key"] = store["client_key"]
+
+    replies = client.send_message("register", None, payload, get_queue=True)
+    prompted = False
+    while True:
+        try:
+            reply = replies.get(timeout=60 if prompted else timeout)
+        except Empty:
+            if prompted:
+                raise PairingError("TV pairing prompt timed out.") from None
+            raise TimeoutError("No webOS registration response.") from None
+
+        data = reply.get("payload") or {}
+        if reply.get("type") == "registered" and data.get("client-key"):
+            store["client_key"] = data["client-key"]
+            return
+        if (
+            reply.get("type") == "response"
+            and data.get("pairingType") == "PROMPT"
+            and not prompted
+        ):
+            print("Accept the connection prompt on the TV.", flush=True)
+            prompted = True
+            continue
+        reason = (
+            reply.get("error")
+            or data.get("errorText")
+            or "Unexpected registration response"
+        )
+        raise PairingError(f"webOS registration failed: {reason}")
+
+
 def connect_webos(
     tv_ip,
     store,
@@ -442,8 +497,7 @@ def connect_webos(
     """
     Retry complete webOS sessions until registration succeeds.
 
-    Each registration attempt is intentionally short so a half-awake TV
-    cannot consume the entire overall retry budget.
+    Only an on-screen consent prompt can extend the registration wait.
     """
     deadline = time.time() + timeout
     attempt = 1
@@ -460,30 +514,12 @@ def connect_webos(
 
             print("WebSocket connected. Registering...")
 
-            registered = False
-
-            for status in client.register(
-                store,
-                timeout=register_timeout,
-            ):
-                if status == WebOSClient.PROMPTED:
-                    print("Accept the connection prompt on the TV.")
-
-                elif status == WebOSClient.REGISTERED:
-                    print("Registered with TV.")
-                    registered = True
-                    break
-
-            if registered:
-                return client
-
-            raise RuntimeError(
-                "Registration ended without reaching REGISTERED state."
-            )
+            register_webos(client, store, register_timeout)
+            print("Registered with TV.")
+            return client
 
         except Exception as e:
             last_error = e
-            print(f"webOS not ready yet: {e}")
 
             if client is not None:
                 try:
@@ -491,6 +527,9 @@ def connect_webos(
                 except Exception:
                     pass
 
+            if isinstance(e, PairingError):
+                raise
+            print(f"webOS not ready yet: {e}")
             remaining = deadline - time.time()
 
             if remaining <= 0:
@@ -615,6 +654,8 @@ def run_tv_action(target_input):
                     timeout=WEBOS_PROBE_TIMEOUT,
                 )
                 return 0
+            except PairingError:
+                raise
             except Exception as e:
                 print(f"Reachability probe could not confirm state: {e}")
                 print("Falling back to Wake-on-LAN flow.")
@@ -864,7 +905,10 @@ def listen_for_hid_button(target_input):
                             "Matched button press on "
                             f"{key.data['devnode']}. Triggering TV action."
                         )
-                        run_tv_action(target_input)
+                        try:
+                            run_tv_action(target_input)
+                        except PairingError as exc:
+                            print(exc, file=sys.stderr, flush=True)
                         last_trigger_at = now
                     elif trace_matches and traces_emitted < trace_limit:
                         print(
